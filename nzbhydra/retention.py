@@ -15,11 +15,7 @@ clock = getattr(time, 'monotonic', time.time)
 def queue_diagnostics(database):
     """Only structural diagnostics; never SQL, parameters, or database paths."""
     try:
-        writes, reads = database.queue_size()
-        writer = database._writer.is_alive()
-        readers = sum(1 for worker in database._readers if worker.is_alive())
-        return "write_queue=%d read_queue=%d writer_alive=%s readers_alive=%d" % (
-            writes, reads, writer, readers)
+        return "queue=%d worker_alive=%s" % (database.queue_size(), database.worker_alive())
     except Exception:
         return "queue_state=unavailable"
 
@@ -28,6 +24,9 @@ def timeout_context(traceback):
     """Emit only fixed labels for known application call sites; no source text."""
     labels = {
         ('search.py', 'search'): 'search',
+        ('search.py', 'pick_indexers'): 'provider-selection',
+        ('search.py', 'count_api_hits'): 'quota-hit-count',
+        ('search.py', 'count_downloads'): 'quota-download-count',
         ('search.py', 'saveSearch'): 'save-search',
         ('search.py', 'tryGetOrCreateSearchResultDbEntry'): 'persist-result',
         ('search.py', 'search_and_handle_db'): 'persist-provider-response',

@@ -43,7 +43,7 @@ except:
 import threading
 import urllib
 from builtins import *
-from playhouse.sqliteq import ResultTimeout
+from playhouse.sqliteq import ResultTimeout, current_request
 from nzbhydra.retention import queue_diagnostics, timeout_context
 from peewee import fn, OperationalError
 from jwt import DecodeError, ExpiredSignature
@@ -177,8 +177,8 @@ def disable_caching(response):
 def database_timeout_handler(exception):
     # No SQL, parameters, paths, or exception text in this diagnostic/response.
     worker = getattr(exception, 'worker_state', ('unknown', 'unknown', 'unknown'))
-    logger.error("Database result timed out; operation=%s; %s; worker_operation=%s role=%s phase=%s",
-                 timeout_context(sys.exc_info()[2]), queue_diagnostics(database.db), *worker)
+    logger.error("Database result timed out; request=%s; operation=%s; %s; worker_operation=%s role=%s phase=%s",
+                 current_request(), timeout_context(sys.exc_info()[2]), queue_diagnostics(database.db), *worker)
     return "Database temporarily unavailable; please retry later.", 503, {"Retry-After": "60"}
 
 
@@ -186,8 +186,8 @@ def database_timeout_handler(exception):
 def database_operational_error_handler(exception):
     if exception.args not in (("database is locked",), ("database table is locked",)):
         return all_exception_handler(exception)
-    logger.warning("Database write contention; operation=%s; %s",
-                   timeout_context(sys.exc_info()[2]), queue_diagnostics(database.db))
+    logger.warning("Database write contention; request=%s; operation=%s; %s",
+                   current_request(), timeout_context(sys.exc_info()[2]), queue_diagnostics(database.db))
     return "Database temporarily unavailable; please retry later.", 503, {"Retry-After": "60"}
 
 
