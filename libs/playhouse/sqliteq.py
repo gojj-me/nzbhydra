@@ -1,5 +1,6 @@
 # Local NZBHydra changes: a single worker owns the connection, application
-# transactions have one owning thread, and reads have execution deadlines.
+# transactions have one owning thread (other threads may only SELECT while one
+# is open), and reads have execution deadlines.
 import contextlib
 import itertools
 import logging
@@ -205,9 +206,12 @@ class SqliteQueueDatabase(SqliteExtDatabase):
 
     SQLite already serializes statements on a shared connection, so separate
     reader and writer threads add ordering hazards without adding concurrency.
-    A transaction belongs to the thread that began it: other threads queue
-    nothing until it has committed or rolled back. The ``readers`` argument is
-    accepted for compatibility and ignored.
+    A transaction belongs to the thread that began it. Until it has committed or
+    rolled back, other threads' writes and BEGIN wait. Their SELECT statements
+    still run between its statements, so they are not delayed for as long as the
+    transaction stays open; on the shared connection they can see its
+    uncommitted rows. The ``readers`` argument is accepted for compatibility and
+    ignored.
 
     Reads and BEGIN expire with their caller: expired queued work is skipped and
     an expired executing statement is interrupted. Writes are never discarded,
@@ -515,8 +519,12 @@ class SqliteQueueDatabase(SqliteExtDatabase):
     def execute_sql(self, sql, params=None, require_commit=True, timeout=None):
         timeout = self._results_timeout if timeout is None else timeout
         cursor = self._new_cursor(sql, params, require_commit, timeout)
+        # Interrupting a SELECT never rolls back an open transaction, so one from
+        # another thread is safe to run inside it.
+        read_only = sql.lstrip()[:6].upper() == 'SELECT'
         with self._gate:
-            self._wait_for_gate(cursor, reentrant=True)
+            if not read_only:
+                self._wait_for_gate(cursor, reentrant=True)
             cursor.token = self._owned_token()
             self._queue.put(cursor)
         return cursor

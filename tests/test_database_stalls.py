@@ -199,23 +199,57 @@ class TransactionOwnershipTests(Base):
         self.assertEqual([], errors)
         self.assertEqual({'independent'}, self.names())
 
+    def in_other_thread(self, work, wait=3):
+        outcome = []
+
+        def run():
+            try:
+                outcome.append(('ok', work()))
+            except Exception as exc:
+                outcome.append(('error', type(exc)))
+
+        thread = threading.Thread(target=run)
+        started = time.time()
+        thread.start()
+        thread.join(wait)
+        self.assertFalse(thread.is_alive(), 'other thread did not finish')
+        return outcome[0], time.time() - started
+
+    def test_reads_from_other_threads_proceed_during_a_transaction(self):
+        # Result persistence holds a transaction across many slow lookups; other
+        # searches' admission reads must not wait for all of it.
+        database.Indexer.create(name='seed')
+        database.db._results_timeout = 0.5
+        with database.db.atomic():
+            database.Indexer.create(name='pending')
+            (kind, value), elapsed = self.in_other_thread(
+                lambda: database.Indexer.select().where(database.Indexer.name == 'seed').count())
+            self.assertEqual(('ok', 1), (kind, value))
+            self.assertLess(elapsed, 0.4)
+            database.Indexer.create(name='pending-too')
+        self.assertEqual({'seed', 'pending', 'pending-too'}, self.names())
+
+    def test_expired_read_from_another_thread_leaves_the_transaction_intact(self):
+        with database.db.atomic():
+            database.Indexer.create(name='kept')
+            (kind, value), _ = self.in_other_thread(
+                lambda: database.db.execute_sql('SELECT (%s)' % ENDLESS, require_commit=False,
+                                                timeout=0.3).fetchone())
+            self.assertEqual(('error', ResultTimeout), (kind, value))
+            database.Indexer.create(name='kept-too')
+        self.assertEqual({'kept', 'kept-too'}, self.names())
+
     def test_waiting_for_a_transaction_is_bounded(self):
         database.db._results_timeout = 0.2
-        errors = []
 
-        def blocked():
-            try:
-                list(database.Indexer.select())
-            except Exception as exc:
-                errors.append(type(exc))
+        def second_transaction():
+            with database.db.atomic():
+                pass
 
         with database.db.atomic():
-            thread = threading.Thread(target=blocked)
-            started = time.time()
-            thread.start()
-            thread.join(3)
-            self.assertLess(time.time() - started, 2)
-        self.assertEqual([ResultTimeout], errors)
+            (kind, value), elapsed = self.in_other_thread(second_transaction)
+        self.assertEqual(('error', ResultTimeout), (kind, value))
+        self.assertLess(elapsed, 2)
 
 
 class DeadlineTests(Base):
