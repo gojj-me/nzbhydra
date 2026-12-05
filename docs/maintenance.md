@@ -43,11 +43,25 @@ A failed unfinished batch is rolled back; earlier committed batches remain commi
 
 Before activating schema changes, follow the deployment snapshot and recovery requirements. Returning to older code alone does not restore the earlier database state.
 
-Transaction diagnostics record completed SQLite begin, commit and rollback calls with fixed application labels. SQLite lock errors report the worker role and execution duration. Retention records successful batches that deleted rows, including the row count and duration. Compare these events around a failure to identify overlap. Close timing is evidence of overlap, but does not by itself identify the connection responsible for a lock.
+Transaction begin, commit and rollback messages are informational and are not written at the application's default log configuration; use the warning-level events described under connection ownership. SQLite lock errors report the operation role and execution duration. Retention records successful batches that deleted rows, including the row count and duration. Compare these events around a failure to identify overlap. Close timing is evidence of overlap, but does not by itself identify the connection responsible for a lock.
 
 ## Search history lookup indexes
 
 Schema version 23 adds four non-unique lookup indexes for the TVDB, TVRage, IMDb and TMDB identifiers used by the search history joins. New databases create them during initialization. Existing databases add them before advancing the schema version. A retry can safely reuse indexes created during an interrupted migration. The count, filtering, grouping and pagination queries keep their existing result semantics. Follow the deployment snapshot and recovery procedure before activating the migration.
+
+## Database connection ownership and execution deadlines
+
+The application shares one SQLite connection. One worker thread executes every statement, commit and rollback in queue order, and closes each cursor after reading it. Separate reader and writer threads did not add concurrency, because SQLite serializes statements on a connection, and they allowed a commit to run before its queued `BEGIN`. That left a transaction open: later writes could fail with `database is locked` after another connection committed, uncommitted rows stayed invisible to other connections, and the write-ahead log could keep growing.
+
+A transaction belongs to the thread that began it. Statements from other threads wait until it commits or rolls back. Transactions start with `BEGIN IMMEDIATE`, so another connection's commit cannot leave them with a stale snapshot. Application code must keep transactions short and free of network requests.
+
+Reads and `BEGIN` carry the queue's 20-second result deadline. Expired queued work is skipped. An expired executing statement is interrupted with SQLite's progress handler, which only the worker invokes, so it cannot cancel another operation. An interruption inside a transaction rolls the whole transaction back. The caller receives the existing result timeout and HTTP 503 response. Writes are never discarded or interrupted: they record provider accounting and cooldown state, so a write whose caller stopped waiting still runs. Startup, migrations and the explicit database deletion run without deadlines. A progress handler cannot interrupt a single blocked operating-system read, and SQLite lock waits remain bounded by the connection's busy timeout.
+
+Diagnostics use fixed operation labels, which separate quota hit counts, quota download counts, provider selection and persistence, plus a generated request identifier. Expired operations, lock failures, slow operations and slow transactions are logged without SQL, parameters or result data.
+
+## Provider quota window index
+
+Provider hit and download limits count one indexer's API accesses inside a rolling or daily reset window. Without a time index each check visited that indexer's whole access history. Schema version 24 adds `indexerapiaccess (indexer_id, time, response_successful)` for new and existing databases. Index creation is repeatable and completes before the version advances. Quota decisions are unchanged. Building it on a large history extends the first startup, so check it against the deployment health-check window before activating.
 
 ## Provider recovery and search outcomes
 

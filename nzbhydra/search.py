@@ -9,6 +9,7 @@ import hashlib
 import logging
 import random
 import re
+import uuid
 from itertools import groupby
 from sets import Set
 from sqlite3 import OperationalError
@@ -18,6 +19,7 @@ import concurrent
 from builtins import *
 from bunch import Bunch
 from flask import request
+from playhouse.sqliteq import bind_request, current_request
 from requests_futures.sessions import FuturesSession
 from retry import retry
 
@@ -114,6 +116,22 @@ def add_not_picked_indexer(reasonMap, reason, indexerName):
         reasonMap[reason].append(indexerName)
 
 
+def count_api_hits(query):
+    return query.count()
+
+
+def first_api_hit_in_window(query, limit):
+    return list(query.order_by(IndexerApiAccess.time.desc()).offset(limit - 1).limit(1).dicts())
+
+
+def count_downloads(query):
+    return query.count()
+
+
+def first_download_in_window(query, limit):
+    return list(query.order_by(IndexerApiAccess.time.desc()).offset(limit - 1).limit(1).dicts())
+
+
 def checkHitOrDownloadLimit(p):
     if p.settings.hitLimit > 0 or p.settings.downloadLimit > 0:
         if p.settings.hitLimitResetTime:
@@ -125,13 +143,13 @@ def checkHitOrDownloadLimit(p):
             comparisonTime = arrow.get(arrow.utcnow().datetime - datetime.timedelta(days=1))
     if p.settings.hitLimit > 0:
         apiHitsQuery = IndexerApiAccess().select().where((IndexerApiAccess.indexer == p.indexer) & (IndexerApiAccess.time > comparisonTime) & IndexerApiAccess.response_successful)
-        apiHits = apiHitsQuery.count()
+        apiHits = count_api_hits(apiHitsQuery)
         if apiHits >= p.settings.hitLimit:
             if p.settings.hitLimitResetTime:
                 logger.info("Did not pick %s because its API hit limit of %d was reached. Will pick again after %02d:00" % (p, p.settings.hitLimit, p.settings.hitLimitResetTime))
             else:
                 try:
-                    firstHitTimeInWindow = arrow.get(list(apiHitsQuery.order_by(IndexerApiAccess.time.desc()).offset(p.settings.hitLimit - 1).dicts())[0]["time"]).to("local")
+                    firstHitTimeInWindow = arrow.get(first_api_hit_in_window(apiHitsQuery, p.settings.hitLimit)[0]["time"]).to("local")
                     nextHitAfter = arrow.get(firstHitTimeInWindow + datetime.timedelta(days=1))
                     logger.info("Did not pick %s because its API hit limit of %d was reached. Next possible hit at %s" % (p, p.settings.hitLimit, nextHitAfter.format('YYYY-MM-DD HH:mm')))
                 except IndexerApiAccess.DoesNotExist:
@@ -142,13 +160,13 @@ def checkHitOrDownloadLimit(p):
 
     if p.settings.downloadLimit > 0:
         downloadsQuery = IndexerNzbDownload().select(IndexerApiAccess, IndexerNzbDownload).join(IndexerApiAccess).where((IndexerApiAccess.indexer == p.indexer) & (IndexerApiAccess.time > comparisonTime))
-        downloads = downloadsQuery.count()
+        downloads = count_downloads(downloadsQuery)
         if downloads >= p.settings.downloadLimit:
             if p.settings.hitLimitResetTime:
                 logger.info("Did not pick %s because its download limit of %d was reached. Will pick again after %02d:00" % (p, p.settings.downloadLimit, p.settings.hitLimitResetTime))
             else:
                 try:
-                    firstHitTimeInWindow = arrow.get(list(downloadsQuery.order_by(IndexerApiAccess.time.desc()).offset(p.settings.downloadLimit - 1).limit(1).dicts())[0]["time"]).to("local")
+                    firstHitTimeInWindow = arrow.get(first_download_in_window(downloadsQuery, p.settings.downloadLimit)[0]["time"]).to("local")
                     nextHitAfter = arrow.get(firstHitTimeInWindow + datetime.timedelta(days=1))
                     logger.info("Did not pick %s because its download limit of %d was reached. Next possible hit at %s" % (p, p.settings.downloadLimit, nextHitAfter.format('YYYY-MM-DD HH:mm')))
                 except IndexerApiAccess.DoesNotExist:
@@ -268,6 +286,7 @@ pseudo_cache = {}
 
 
 def search(search_request):
+    bind_request(uuid.uuid4().hex[:8])
     logger.info("Starting new search: %s" % search_request)
     if search_request.maxage is None and config.settings.searching.maxAge:
         search_request.maxage = config.settings.searching.maxAge
@@ -562,6 +581,11 @@ def search_and_handle_db(dbsearch, indexers_and_search_requests):
     return {"results": results_by_indexer, "dbsearch": dbsearch}
 
 
+def _search_indexer(request_id, indexer, search_request):
+    bind_request(request_id)
+    return indexer.search(search_request)
+
+
 def start_search_futures(indexers_and_search_requests):
     indexer_to_searchresults = {}
 
@@ -569,7 +593,7 @@ def start_search_futures(indexers_and_search_requests):
         futures_to_indexers = {}
         count = 1
         for indexer, search_request in indexers_and_search_requests.items():
-            future = executor.submit(indexer.search, copy.copy(search_request))
+            future = executor.submit(_search_indexer, current_request(), indexer, copy.copy(search_request))
             futures_to_indexers[future] = indexer
             logger.debug("Added %d of %d calls to executor" % (count, len(indexers_and_search_requests)))
             count += 1

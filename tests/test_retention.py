@@ -131,7 +131,7 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(2, expected[2]['totalRequests'])
         database.update_db(self.path)
         database.update_db(self.path)
-        self.assertEqual(23, database.VersionInfo.get().version)
+        self.assertEqual(database.DATABASE_VERSION, database.VersionInfo.get().version)
         self.assertTrue(set(names).issubset(indexes()))
         self.assertEqual(expected, [get_search_requests(page=1, limit=2, **args)
                                     for args in requests])
@@ -296,19 +296,18 @@ class RetentionTests(unittest.TestCase):
             search.saveSearch(item)
         self.assertEqual(1, item.calls)
 
-    def test_real_queue_timeout_keeps_work_pending_until_worker_released(self):
+    def test_real_queue_timeout_never_runs_abandoned_queued_work(self):
         path = os.path.join(self.folder, 'queue-probe.db')
         queued = SqliteQueueDatabase(path, autostart=False, results_timeout=0.03)
         original = queued._SqliteQueueDatabase__execute_sql
         entered, release = threading.Event(), threading.Event()
-        def delayed(*args, **kwargs):
+        executed = []
+        def delayed(sql, *args, **kwargs):
+            executed.append(sql)
             entered.set()
             release.wait(2)
-            return original(*args, **kwargs)
+            return original(sql, *args, **kwargs)
         queued._SqliteQueueDatabase__execute_sql = delayed
-        # Establish the connection before testing queue delay, so teardown is
-        # independent of this vendored worker-start/stop connection-lock race.
-        queued.connect()
         queued.start()
         try:
             cursor = queued.execute_sql('SELECT 1', require_commit=False)
@@ -317,14 +316,16 @@ class RetentionTests(unittest.TestCase):
             with self.assertRaises(ResultTimeout): cursor.fetchone()
             self.assertLess(time.time() - started, 0.5)
             self.assertFalse(cursor._event.is_set())
-            self.assertTrue(queued._readers[0].is_alive())
+            self.assertTrue(queued.worker_alive())
             second = queued.execute_sql('SELECT 2', require_commit=False)
-            self.assertEqual(1, queued.queue_size()[1])
+            self.assertEqual(1, queued.queue_size())
+            time.sleep(0.05)
             release.set()
+            with self.assertRaises(ResultTimeout): second._wait(timeout=1)
             cursor._wait(timeout=1)
-            second._wait(timeout=1)
-            self.assertEqual((1,), cursor.fetchone())
-            self.assertEqual((2,), second.fetchone())
+            self.assertEqual(['SELECT 1'], executed)
+            self.assertEqual((3,), queued.execute_sql('SELECT 3', require_commit=False,
+                                                      timeout=1).fetchone())
         finally:
             release.set()
             queued.stop()
@@ -333,8 +334,8 @@ class RetentionTests(unittest.TestCase):
     def test_dead_worker_diagnostic_is_distinct_from_backlog(self):
         queued = SqliteQueueDatabase(os.path.join(self.folder, 'not-started.db'), autostart=False)
         value = retention.queue_diagnostics(queued)
-        self.assertIn('writer_alive=False', value)
-        self.assertIn('readers_alive=0', value)
+        self.assertIn('queue=0', value)
+        self.assertIn('worker_alive=False', value)
         self.assertNotIn(self.folder, value)
 
     def test_invalid_period_is_nonfatal_and_backed_off(self):

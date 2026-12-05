@@ -15,6 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, ROOT + '/libs']
 SUITES = ['platform_cleanup', 'metadata_credentials', 'tls', 'binsearch', 'nzbindex_details',
           'nzbindex', 'search_lock', 'redaction', 'rate_limit', 'indexer_disable', 'retention',
+          'database_stalls',
           'release_readiness']
 
 

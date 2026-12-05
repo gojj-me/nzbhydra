@@ -20,7 +20,7 @@ logger = logging.getLogger('root')
 
 db = SqliteQueueDatabase(None, autostart=False, results_timeout=20.0, autocommit=False)
 
-DATABASE_VERSION = 23
+DATABASE_VERSION = 24
 
 
 class JSONField(TextField):
@@ -223,33 +223,43 @@ def init_db(dbfile):
     db.start()
     db.init(dbfile)
 
-    logger.info("Initializing database and creating tables")
-    for t in tables:
-        try:
-            t.create_table()
-        except OperationalError:
-            logger.exception("Error while creating table %s" % t)
+    with db.unbounded():
+        logger.info("Initializing database and creating tables")
+        for t in tables:
+            try:
+                t.create_table()
+            except OperationalError:
+                logger.exception("Error while creating table %s" % t)
 
-    ensure_history_lookup_indexes()
+        ensure_history_lookup_indexes()
+        ensure_quota_index()
 
-    logger.info("Created new version info entry with database version %d" % DATABASE_VERSION)
-    VersionInfo(version=DATABASE_VERSION).create()
+        logger.info("Created new version info entry with database version %d" % DATABASE_VERSION)
+        VersionInfo(version=DATABASE_VERSION).create()
 
 
 def truncate_db():
     logger.warn("Truncating database")
-    IndexerNzbDownload.delete().execute()
-    SearchResult.delete().execute()
-    TvIdCache.delete().execute()
-    MovieIdCache.delete().execute()
-    IndexerStatus.delete().execute()
-    IndexerApiAccess.delete().execute()
-    IndexerSearch.delete().execute()
-    Search.delete().execute()
-    Indexer.delete().execute()
+    # An explicit administrative deletion must not stop halfway at a deadline.
+    with db.unbounded():
+        IndexerNzbDownload.delete().execute()
+        SearchResult.delete().execute()
+        TvIdCache.delete().execute()
+        MovieIdCache.delete().execute()
+        IndexerStatus.delete().execute()
+        IndexerApiAccess.delete().execute()
+        IndexerSearch.delete().execute()
+        Search.delete().execute()
+        Indexer.delete().execute()
 
 
 def update_db(dbfile):
+    # Migrations must run to completion, however large the existing database is.
+    with db.unbounded():
+        _update_db(dbfile)
+
+
+def _update_db(dbfile):
     # CAUTION: Don't forget to increase the default value for VersionInfo
     logger.debug("Initing")
     db.start()
@@ -668,6 +678,21 @@ def update_db(dbfile):
         ensure_history_lookup_indexes()
         vi.version = 23
         vi.save()
+
+    if vi.version == 23:
+        logger.info("Adding provider quota window index")
+        ensure_quota_index()
+        vi.version = 24
+        vi.save()
+        logger.info("Database quota index migration completed")
+
+
+def ensure_quota_index():
+    # Quota checks count one provider's accesses inside a recent time window.
+    # response_successful is included so the hit count can use the index alone.
+    db.execute_sql('CREATE INDEX IF NOT EXISTS "indexerapiaccess_indexer_id_time" '
+                   'ON "indexerapiaccess" ("indexer_id", "time", "response_successful")',
+                   timeout=900).rowcount
 
 
 def ensure_history_lookup_indexes():
