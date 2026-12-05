@@ -41,6 +41,7 @@ Run commands from the repository root. Use an isolated Linux container with the 
 - Application search-lock regression: `python2.7 -B tests/test_search_lock.py`, covering exception exits, waiting requests and fixed-label diagnostics.
 - Application logging regression: `python2.7 -B tests/test_redaction.py`, with invented credentials, managed handlers and disposable SQLite state.
 - Application rate-limit regression: `python2.7 -B tests/test_rate_limit.py`, with synthetic HTTP responses and disposable SQLite state.
+- Application database stall regression: `python2.7 -B tests/test_database_stalls.py`, covering SQLite transaction ownership, read deadlines, quota queries and Newznab recovery with synthetic providers and disposable data.
 - Application retention regression: `python2.7 -B tests/test_retention.py`, with synthetic data and no provider access.
 - Application authentication regression: `python2.7 -B tests/test_indexer_disable.py`, using the bundled dependencies and disposable SQLite data. Run relevant additional application tests for the behavior being changed.
 - Packaging: `python3 scripts/package_release.py --tag <existing-numeric-0.2.x-tag> --output <temporary-output-directory>` builds artifacts from that immutable tag; it does not publish or deploy them. Do not create a release tag merely to test packaging.
