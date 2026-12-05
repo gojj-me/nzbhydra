@@ -416,6 +416,39 @@ class NewznabRecoveryTests(Base):
         self.assertEqual(1, len(self.items(self.get('t=search'))))
         self.assertLess(time.time() - started, 3)
 
+    def test_pagination_keeps_result_identity_and_persists_once(self):
+        import hashlib
+        self.provide(FakeProvider('alpha', results=5))
+        indexer = database.Indexer.get(database.Indexer.name == 'alpha').id
+        expected = set(hashlib.sha1(str(indexer) + 'alpha-%d' % n).hexdigest() for n in range(5))
+        seen = []
+        search.pseudo_cache.clear()
+        for offset in (0, 2, 4):
+            response = self.client.get('/api?t=search&q=page&limit=2&offset=%d&apikey=invented-key&o=json' % offset)
+            seen += [item['guid'] for item in self.items(response)]
+        self.assertEqual(5, len(seen))
+        self.assertEqual(expected, set(seen))
+        self.assertEqual(expected, set(row.id for row in database.SearchResult.select()))
+        self.assertEqual(expected, set(item['guid'] for item in self.items(self.get('t=search&q=page'))))
+        self.assertEqual(5, database.SearchResult.select().count())
+
+    def test_uncached_then_cached_id_conversion(self):
+        from nzbhydra import infos
+        original = infos.imdbid_to_tmdbid
+        calls = []
+
+        def lookup(identifier):
+            calls.append(identifier)
+            return '42', 'Synthetic Movie'
+
+        infos.imdbid_to_tmdbid = lookup
+        try:
+            self.assertEqual('42', infos.convertId('imdb', 'tmdb', 'tt0000001'))
+            self.assertEqual('42', infos.convertId('imdb', 'tmdb', 'tt0000001'))
+        finally:
+            infos.imdbid_to_tmdbid = original
+        self.assertEqual(['tt0000001'], calls)
+
     def test_authentication_still_required(self):
         self.assertEqual(401, self.client.get('/api?t=search').status_code)
 
