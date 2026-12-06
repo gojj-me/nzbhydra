@@ -30,6 +30,13 @@ SOURCE_ROOTS = ('libs', 'nzbhydra', 'static', 'templates', 'onlinehelp')
 REPOSITORY = 'gojj-me/nzbhydra'
 API = 'https://api.github.com/repos/' + REPOSITORY
 
+# The image's own init script recursively changes ownership of all persistent storage on every start. The
+# replacement limits that to the data and application directories. The image runs this script before any hook from
+# /config, so the hook can only install the replacement for later starts. Python 2.7 and 3 compatible bytes.
+STARTUP_SCRIPT = '/etc/cont-init.d/30-config'
+STARTUP_STOCK_SHA256 = '55ce9abe9f0d73e58d3be28b3e78bb6b389b9f2d35d161afe5d14a4b67b12f25'
+STARTUP_REPLACEMENT = b'#!/usr/bin/with-contenv bash\nset -eu\nmkdir -p /config/hydra\nchown abc:abc /config/hydra /app/hydra\n'
+
 SOURCE_FILES = ('nzbhydra.py', 'version.txt', 'changelog.md', 'LICENSE')
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_EXPANDED = 256 * 1024 * 1024
@@ -445,7 +452,36 @@ def recover(root):
             shutil.rmtree(staged)
 
 
+def startup_script_state(path=None):
+    """One of: absent, stock, replaced, unknown. Read-only."""
+    path = path or STARTUP_SCRIPT
+    if not os.path.isfile(path):
+        return 'absent'
+    value = digest(path)
+    if value == hashlib.sha256(STARTUP_REPLACEMENT).hexdigest():
+        return 'replaced'
+    return 'stock' if value == STARTUP_STOCK_SHA256 else 'unknown'
+
+
+def ensure_startup_script(root, path=None):
+    """Install the replacement over the image's stock script; leave anything else alone."""
+    path = path or STARTUP_SCRIPT
+    state = startup_script_state(path)
+    if state == 'stock':
+        saved = os.path.join(root, 'state', 'original-30-config')
+        if not os.path.isfile(saved):
+            with open(path, 'rb') as stream:
+                atomic_write(saved, stream.read(), 0o600)
+        atomic_write(path, STARTUP_REPLACEMENT, 0o755)
+        print('Startup script: stock image script replaced; later starts skip the recursive ownership change', file=sys.stderr)
+        return 'applied'
+    if state == 'unknown':
+        print('WARNING: %s is neither the known image script nor the maintained replacement; left unchanged' % path, file=sys.stderr)
+    return state
+
+
 def boot(root):
+    ensure_startup_script(root)
     selected_path = os.path.join(root, 'state', 'selected.json')
     pending_path = os.path.join(root, 'state', 'pending.json')
     if os.path.exists(pending_path):
@@ -574,7 +610,9 @@ def main():
     args = parser.parse_args()
     if args.command == 'status':
         result = read_json(os.path.join(args.root, 'state', 'selected.json'))
-        result = dict(result, verified=verify_release(os.path.join(args.root, 'current')) == result, maintenance_revision=os.environ.get('NZBHYDRA_TOOL_REVISION', 'unversioned-flat-tool'))
+        result = dict(result, verified=verify_release(os.path.join(args.root, 'current')) == result, maintenance_revision=os.environ.get('NZBHYDRA_TOOL_REVISION', 'unversioned-flat-tool'),
+                      startup_script=startup_script_state(),
+                      archive_cached=os.path.isfile(os.path.join(args.root, 'cache', result['source_commit'] + '.tar.gz')))
     elif args.command == 'check':
         item = latest_release()
         result = {'stable_legacy_release': item['tag_name'] if item else None, 'policy': policy(args.root)}

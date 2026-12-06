@@ -35,9 +35,62 @@ class MaintenanceTests(unittest.TestCase):
     def setUp(self):
         self.root = os.path.realpath(tempfile.mkdtemp(prefix='maintenance-test-'))
         m.setup(self.root)
+        # Never touch a real image script, even in a disposable container.
+        self.startup = os.path.join(self.root, 'startup-script')
+        self.saved_startup, m.STARTUP_SCRIPT = m.STARTUP_SCRIPT, self.startup
 
     def tearDown(self):
+        m.STARTUP_SCRIPT = self.saved_startup
         shutil.rmtree(self.root)
+
+    STOCK = b'#!/usr/bin/with-contenv bash\n\n#\xc2\xa0make our folders\nmkdir -p \\\n\t/config/hydra\n\n#\xc2\xa0permissions\nchown -R abc:abc \\\n\t/config \\\n\t/app/hydra\n'
+
+    def write_startup(self, data, mode=0o664):
+        with open(self.startup, 'wb') as stream:
+            stream.write(data)
+        os.chmod(self.startup, mode)
+
+    def test_startup_replacement_is_installed_once_over_the_stock_script(self):
+        self.write_startup(self.STOCK)
+        self.assertEqual('stock', m.startup_script_state())
+        self.assertEqual('applied', m.ensure_startup_script(self.root))
+        self.assertEqual('replaced', m.startup_script_state())
+        with open(self.startup, 'rb') as stream:
+            self.assertEqual(m.STARTUP_REPLACEMENT, stream.read())
+        self.assertEqual(0o755, os.stat(self.startup).st_mode & 0o777)
+        with open(os.path.join(self.root, 'state', 'original-30-config'), 'rb') as stream:
+            self.assertEqual(self.STOCK, stream.read())
+        before = os.stat(self.startup).st_mtime
+        self.assertEqual('replaced', m.ensure_startup_script(self.root))
+        self.assertEqual(before, os.stat(self.startup).st_mtime)
+
+    def test_startup_replacement_keeps_an_existing_saved_original(self):
+        self.write_startup(self.STOCK)
+        saved = os.path.join(self.root, 'state', 'original-30-config')
+        with open(saved, 'wb') as stream:
+            stream.write(b'earlier copy')
+        m.ensure_startup_script(self.root)
+        with open(saved, 'rb') as stream:
+            self.assertEqual(b'earlier copy', stream.read())
+
+    def test_unknown_or_missing_startup_script_is_left_alone(self):
+        self.assertEqual('absent', m.ensure_startup_script(self.root))
+        self.assertFalse(os.path.exists(self.startup))
+        self.write_startup(b'#!/bin/sh\necho different image\n')
+        self.assertEqual('unknown', m.ensure_startup_script(self.root))
+        with open(self.startup, 'rb') as stream:
+            self.assertEqual(b'#!/bin/sh\necho different image\n', stream.read())
+
+    def test_stock_hash_and_replacement_are_the_known_bytes(self):
+        import hashlib
+        self.assertEqual(m.STARTUP_STOCK_SHA256, hashlib.sha256(self.STOCK).hexdigest())
+        self.assertEqual('269a97d8820dcd543b78eb74e23201f26bb10246fa5d380f40e4eee0c5b8a94f', hashlib.sha256(m.STARTUP_REPLACEMENT).hexdigest())
+
+    def test_boot_installs_the_replacement_even_when_no_build_is_selected(self):
+        self.write_startup(self.STOCK)
+        with self.assertRaises(RuntimeError):
+            m.boot(self.root)
+        self.assertEqual('replaced', m.startup_script_state())
 
     def test_setup_preserves_service_owned_secret_tree(self):
         secrets = os.path.join(self.root, 'secrets')
