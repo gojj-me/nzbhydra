@@ -28,6 +28,20 @@ These are application interface paths, not a description of a personal deploymen
 
 The legacy image's custom initialization facility runs the persistent startup hook. On each container start it must idempotently configure application startup to use the selected release. Startup changes made only inside the disposable container filesystem must be reapplied after recreation. Do not assume that every unrelated LinuxServer image has an identical startup interface; validate against the supported legacy image.
 
+## Image startup script
+
+The supported legacy image runs `/etc/cont-init.d/30-config` before it runs hooks from `/config`. The stock script recursively changes ownership of all of `/config` on every start, which is slow with large persistent storage and briefly changes ownership of the maintenance tree. A replacement that limits ownership changes to the data and application directories exists only in the container filesystem, so a recreated container starts with the stock script again.
+
+On every start the verified maintenance tool (`boot`) compares the script with two known contents:
+
+| Found | Action |
+| --- | --- |
+| The image's stock script | Save a copy as `state/original-30-config` if none exists, then install the maintained replacement (mode 0755). |
+| The maintained replacement | Nothing. |
+| Anything else, or no script | Leave it unchanged; unknown content logs a warning. |
+
+The replacement is stored inside the hash-verified tool bundle (`maintenance.py`), so it is local and does not depend on GitHub being reachable. The hook cannot prevent the recursive change on the first start of a recreated container, because the image runs the stock script first; that start is slow once, the maintenance tree is returned to root ownership by `setup`, and later starts use the replacement. No container restart is needed. `status` reports `startup_script` (`replaced`, `stock`, `unknown` or `absent`) and `archive_cached`. A different image needs its own reviewed replacement.
+
 ## What survives
 
 | Event | Changes only in the container filesystem | Files in the same persistent /config storage |
