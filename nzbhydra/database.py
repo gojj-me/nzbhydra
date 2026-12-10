@@ -20,22 +20,28 @@ from nzbhydra.redaction import redact_text
 
 logger = logging.getLogger('root')
 
-db = SqliteQueueDatabase(None, autostart=False, results_timeout=20.0, autocommit=False)
+# Slow storage must delay a search rather than fail it. ``timeout`` is how long a
+# statement waits for another connection's write lock (the result cleanup has its
+# own connection); ``results_timeout`` is how long a caller waits for the queue.
+LOCK_WAIT_SECONDS = 30
+db = SqliteQueueDatabase(None, autostart=False, results_timeout=90.0, autocommit=False,
+                         timeout=LOCK_WAIT_SECONDS)
 
 DATABASE_VERSION = 24
 
 
 @contextlib.contextmanager
-def read_connection():
-    """A read-only connection of its own, for the web history pages.
+def outside_search_queue():
+    """Run this thread's queries on a read-only connection of its own.
 
-    These reads scan large tables, so they take as long as the storage needs:
-    they have no deadline and do not occupy the queue that searches use. WAL
-    lets them run while the queue writes.
+    For the web history and statistics pages. They scan large tables, so they
+    take as long as the storage needs: they have no deadline and do not occupy
+    the queue that searches use. WAL lets them run while the queue writes.
     """
-    reader = SqliteExtDatabase(db.database, timeout=30, pragmas=[('query_only', 'ON')])
+    reader = SqliteExtDatabase(db.database, timeout=60, pragmas=[('query_only', 'ON')])
     try:
-        yield reader
+        with db.reading_from(reader):
+            yield
     finally:
         if not reader.is_closed():
             reader.close()

@@ -3,6 +3,7 @@
 Synthetic providers and disposable SQLite only; no network access. Python 2.7.
 """
 from __future__ import print_function
+import contextlib
 import datetime
 import json
 import os
@@ -432,6 +433,24 @@ class NewznabRecoveryTests(Base):
             background.join(2)
         self.assertEqual([], failures)
 
+    def test_search_waits_while_another_writer_holds_the_database(self):
+        # The result cleanup writes on its own connection. On slow storage its
+        # commit can hold the write lock longer than SQLite's default 5 seconds.
+        self.provide(FakeProvider('alpha', results=1))
+        writer = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        writer.execute('BEGIN IMMEDIATE')
+        release = threading.Timer(7, writer.execute, ('COMMIT',))
+        release.start()
+        try:
+            self.assertEqual(1, len(self.items(self.get('t=search'))))
+        finally:
+            release.join()
+            writer.close()
+
+    def test_search_deadline_allows_for_slow_storage(self):
+        # Saving the results of one search can take most of a minute on a busy disk.
+        self.assertGreaterEqual(self.timeout, 60)
+
     def test_stalled_search_returns_503_and_the_next_search_succeeds(self):
         self.provide(FakeProvider('alpha', results=1, hitLimit=1000))
         original = search.count_api_hits
@@ -531,7 +550,9 @@ class HistoryPageTests(Base):
         self.assertEqual(0, downloads['totalDownloads'])
         self.assertEqual([], downloads['nzbDownloads'])
 
-    def test_history_does_not_wait_for_the_search_queue(self):
+    @contextlib.contextmanager
+    def blocked_queue(self):
+        """Keep the queue's worker busy, as a slow statement would."""
         started, release = threading.Event(), threading.Event()
 
         def block():
@@ -545,12 +566,37 @@ class HistoryPageTests(Base):
         busy.start()
         try:
             self.assertTrue(started.wait(3))
-            began = time.time()
-            self.assertEqual(3, len(self.searches()['searchRequests']))
-            self.assertLess(time.time() - began, 3)
+            yield
         finally:
             release.set()
             busy.join(10)
+
+    def test_history_does_not_wait_for_the_search_queue(self):
+        with self.blocked_queue():
+            began = time.time()
+            self.assertEqual(3, len(self.searches()['searchRequests']))
+            self.assertLess(time.time() - began, 3)
+
+    STATISTICS = ('/internalapi/getstats', '/internalapi/getindexerstatuses')
+
+    def get_statistics(self):
+        for path in self.STATISTICS:
+            response = self.client.get(path)
+            self.assertEqual(200, response.status_code, response.data)
+
+    def test_statistics_pages_have_no_deadline(self):
+        timeout = database.db._results_timeout
+        database.db._results_timeout = 1e-9
+        self.get_statistics()
+        # Afterwards this thread uses the queue again, including for writes.
+        database.db._results_timeout = timeout
+        self.add_search('written afterwards')
+
+    def test_statistics_do_not_wait_for_the_search_queue(self):
+        with self.blocked_queue():
+            began = time.time()
+            self.get_statistics()
+            self.assertLess(time.time() - began, 3)
 
     def test_filters_sorting_and_paging_are_unchanged(self):
         filtered = self.searches(filterModel={'query': {'filtertype': 'freetext', 'filter': 'synthetic 1'}})
