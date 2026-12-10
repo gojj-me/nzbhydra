@@ -53,8 +53,6 @@ APPLICATION_OPERATIONS = {
     '_save_movie_id_cache': 'movie-id-cache-write',
     'saveSearch': 'save-search',
     'tryGetOrCreateSearchResultDbEntry': 'persist-result',
-    'getStats': 'stats',
-    'get_indexer_statuses': 'indexer-status',
     '_cacheTvMazeIds': 'tv-metadata-cache',
 }
 
@@ -321,6 +319,16 @@ class SqliteQueueDatabase(SqliteExtDatabase):
         finally:
             self._thread_state.unbounded = previous
 
+    @contextlib.contextmanager
+    def reading_from(self, reader):
+        """Run this thread's statements on ``reader`` instead of the queue."""
+        previous = getattr(self._thread_state, 'reader', None)
+        self._thread_state.reader = reader
+        try:
+            yield
+        finally:
+            self._thread_state.reader = previous
+
     def _new_cursor(self, sql, params, require_commit, timeout, control=None):
         deadline = None
         if getattr(self._thread_state, 'unbounded', False):
@@ -513,6 +521,9 @@ class SqliteQueueDatabase(SqliteExtDatabase):
         return self._worker.is_alive()
 
     def execute_sql(self, sql, params=None, require_commit=True, timeout=None):
+        reader = getattr(self._thread_state, 'reader', None)
+        if reader is not None:
+            return reader.execute_sql(sql, params, require_commit=False)
         timeout = self._results_timeout if timeout is None else timeout
         cursor = self._new_cursor(sql, params, require_commit, timeout)
         # Interrupting a SELECT never rolls back an open transaction, so one from

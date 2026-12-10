@@ -29,6 +29,11 @@ def get_indexer_response_times():
 
 
 def getStats(after=None, before=None):
+    with database.outside_search_queue():
+        return _get_stats(after, before)
+
+
+def _get_stats(after, before):
     if after is None:
         after = 0
     afterSql = "datetime(%d, 'unixepoch')" % after
@@ -372,18 +377,18 @@ HISTORY_COUNT_SECONDS = 60
 _history_counts = {}
 
 
-def count_history(query, reader):
+def count_history(query):
     query = query.order_by()
     if query._group_by:
         sql, params = query.sql()
         sql = "SELECT COUNT(1) FROM (%s) AS wrapped_select" % sql
     else:
         sql, params = query.select(fn.Count(query.model_class._meta.primary_key)).sql()
-    key = (reader.database, sql, tuple(params))
+    key = (database.db.database, sql, tuple(params))
     cached = _history_counts.get(key)
     if cached is not None and time.time() - cached[0] < HISTORY_COUNT_SECONDS:
         return cached[1]
-    total = reader.execute_sql(sql, params, require_commit=False).fetchone()[0]
+    total = database.db.execute_sql(sql, params, require_commit=False).fetchone()[0]
     if len(_history_counts) >= 100:
         _history_counts.clear()
     _history_counts[key] = (time.time(), total)
@@ -392,11 +397,8 @@ def count_history(query, reader):
 
 def read_history(query, page, limit):
     """Total and one page of a history query, read outside the search queue."""
-    with database.read_connection() as reader:
-        total = count_history(query, reader)
-        rows = query.paginate(page, limit).dicts()
-        rows.database = reader
-        return total, list(rows)
+    with database.outside_search_queue():
+        return count_history(query), list(query.paginate(page, limit).dicts())
 
 
 def get_search_requests(page=0, limit=100, sortModel=None, filterModel=None, distinct=False, onlyUser=None):
@@ -431,4 +433,5 @@ def get_search_requests(page=0, limit=100, sortModel=None, filterModel=None, dis
 
 
 def get_indexer_statuses():
-    return list(IndexerStatus().select(Indexer.name, IndexerStatus.first_failure, IndexerStatus.latest_failure, IndexerStatus.disabled_until, IndexerStatus.level, IndexerStatus.reason, IndexerStatus.disabled_permanently).join(Indexer).dicts())
+    with database.outside_search_queue():
+        return list(IndexerStatus().select(Indexer.name, IndexerStatus.first_failure, IndexerStatus.latest_failure, IndexerStatus.disabled_until, IndexerStatus.level, IndexerStatus.reason, IndexerStatus.disabled_permanently).join(Indexer).dicts())

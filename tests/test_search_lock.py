@@ -55,6 +55,11 @@ class SearchLockTests(unittest.TestCase):
         urls = ['/api?t=search&q=synthetic&apikey=invented-key&o=json',
                 '/internalapi/search?query=synthetic&category=all']
         holder = sqlite3.connect(self.folder + '/synthetic.db')
+        # This lock is never released in time: shorten the wait for it.
+        def lock_wait(milliseconds):
+            database.db.execute_sql('PRAGMA busy_timeout = %d' % milliseconds,
+                                    require_commit=False).fetchone()
+        lock_wait(250)
         # Bypass only the retry delay for this test. The original write still
         # runs through the real queue against a separate SQLite transaction.
         original = search.saveSearch
@@ -73,6 +78,7 @@ class SearchLockTests(unittest.TestCase):
         finally:
             holder.close()
             search.saveSearch = original
+            lock_wait(database.LOCK_WAIT_SECONDS * 1000)
 
     def test_timeout_releases_lock_and_next_search_completes(self):
         self.fail_result(ResultTimeout('invented-sensitive-detail'))
