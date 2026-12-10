@@ -4,6 +4,7 @@ from __future__ import print_function
 from __future__ import unicode_literals
 
 import logging
+import time
 from itertools import groupby
 
 import arrow
@@ -321,8 +322,7 @@ def get_nzb_downloads(page=0, limit=100, filterModel=None, sortModel=None):
     query = extendQueryWithFilter(columnNameToEntityMap, filterModel, query)
     query = extendQueryWithSorting(columnNameToEntityMap, query, sortModel, IndexerApiAccess.time.desc())
 
-    total_downloads = query.count()
-    nzb_downloads = list(query.paginate(page, limit).dicts())
+    total_downloads, nzb_downloads = read_history(query, page, limit)
     downloads = {"totalDownloads": total_downloads, "nzbDownloads": nzb_downloads}
     return downloads
 
@@ -366,12 +366,37 @@ def extendQueryWithFilter(columnNameToEntityMap, filterModel, query):
     return query
 
 
-def count_search_history(query):
-    return query.count()
+# Counting a long history scans the whole table, so the total is reused for a
+# short while. The rows themselves are always read fresh.
+HISTORY_COUNT_SECONDS = 60
+_history_counts = {}
 
 
-def fetch_search_history_page(query, page, limit):
-    return list(query.paginate(page, limit).dicts())
+def count_history(query, reader):
+    query = query.order_by()
+    if query._group_by:
+        sql, params = query.sql()
+        sql = "SELECT COUNT(1) FROM (%s) AS wrapped_select" % sql
+    else:
+        sql, params = query.select(fn.Count(query.model_class._meta.primary_key)).sql()
+    key = (reader.database, sql, tuple(params))
+    cached = _history_counts.get(key)
+    if cached is not None and time.time() - cached[0] < HISTORY_COUNT_SECONDS:
+        return cached[1]
+    total = reader.execute_sql(sql, params, require_commit=False).fetchone()[0]
+    if len(_history_counts) >= 100:
+        _history_counts.clear()
+    _history_counts[key] = (time.time(), total)
+    return total
+
+
+def read_history(query, page, limit):
+    """Total and one page of a history query, read outside the search queue."""
+    with database.read_connection() as reader:
+        total = count_history(query, reader)
+        rows = query.paginate(page, limit).dicts()
+        rows.database = reader
+        return total, list(rows)
 
 
 def get_search_requests(page=0, limit=100, sortModel=None, filterModel=None, distinct=False, onlyUser=None):
@@ -399,8 +424,7 @@ def get_search_requests(page=0, limit=100, sortModel=None, filterModel=None, dis
         query = query.where(Search.username == onlyUser)
     if distinct:
         query = query.group_by(Search.internal, Search.query, Search.identifier_key, Search.identifier_value, Search.category, Search.season, Search.episode, Search.type, Search.username, Search.title, Search.author)
-    total_requests = count_search_history(query)
-    requests = fetch_search_history_page(query, page, limit)
+    total_requests, requests = read_history(query, page, limit)
 
     search_requests = {"totalRequests": total_requests, "searchRequests": requests}
     return search_requests

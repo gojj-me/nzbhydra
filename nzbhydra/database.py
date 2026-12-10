@@ -3,6 +3,7 @@ from __future__ import division
 from __future__ import print_function
 from __future__ import unicode_literals
 
+import contextlib
 import datetime
 import hashlib
 import json
@@ -13,6 +14,7 @@ from builtins import *
 from builtins import object
 from dateutil.tz import tzutc
 from playhouse.migrate import *
+from playhouse.sqlite_ext import SqliteExtDatabase
 from playhouse.sqliteq import SqliteQueueDatabase
 from nzbhydra.redaction import redact_text
 
@@ -21,6 +23,22 @@ logger = logging.getLogger('root')
 db = SqliteQueueDatabase(None, autostart=False, results_timeout=20.0, autocommit=False)
 
 DATABASE_VERSION = 24
+
+
+@contextlib.contextmanager
+def read_connection():
+    """A read-only connection of its own, for the web history pages.
+
+    These reads scan large tables, so they take as long as the storage needs:
+    they have no deadline and do not occupy the queue that searches use. WAL
+    lets them run while the queue writes.
+    """
+    reader = SqliteExtDatabase(db.database, timeout=30, pragmas=[('query_only', 'ON')])
+    try:
+        yield reader
+    finally:
+        if not reader.is_closed():
+            reader.close()
 
 
 class JSONField(TextField):

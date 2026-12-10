@@ -487,6 +487,93 @@ class NewznabRecoveryTests(Base):
         self.assertEqual(401, self.client.get('/api?t=search').status_code)
 
 
+class HistoryPageTests(Base):
+    """The web history pages wait for slow storage instead of returning 503."""
+
+    def setUp(self):
+        super(HistoryPageTests, self).setUp()
+        from nzbhydra import web, stats
+        self.stats = stats
+        self.count_seconds = getattr(stats, 'HISTORY_COUNT_SECONDS', None)
+        self.client = web.app.test_client()
+        for number in range(3):
+            self.add_search('synthetic %d' % number)
+
+    def tearDown(self):
+        if self.count_seconds is not None:
+            self.stats.HISTORY_COUNT_SECONDS = self.count_seconds
+        super(HistoryPageTests, self).tearDown()
+
+    def add_search(self, query):
+        database.Search.create(internal=True, query=query, time=datetime.datetime.utcnow())
+        self.settle()
+
+    def post(self, path, body):
+        response = self.client.post(path, data=json.dumps(body), content_type='application/json')
+        self.assertEqual(200, response.status_code, response.data)
+        return json.loads(response.data)
+
+    def searches(self, **body):
+        body.setdefault('filterModel', {})
+        return self.post('/internalapi/getsearchrequests', body)
+
+    def recent(self):
+        response = self.client.get('/internalapi/getsearchrequestsforsearching')
+        self.assertEqual(200, response.status_code, response.data)
+        return json.loads(response.data)
+
+    def test_history_pages_have_no_deadline(self):
+        # Every deadline-bound statement now expires before it can run.
+        database.db._results_timeout = 1e-9
+        self.assertEqual(3, self.searches()['totalRequests'])
+        self.assertEqual(3, len(self.recent()['searchRequests']))
+        downloads = self.post('/internalapi/getnzbdownloads', {'filterModel': {}})
+        self.assertEqual(0, downloads['totalDownloads'])
+        self.assertEqual([], downloads['nzbDownloads'])
+
+    def test_history_does_not_wait_for_the_search_queue(self):
+        started, release = threading.Event(), threading.Event()
+
+        def block():
+            started.set()
+            release.wait(10)
+            return 1
+
+        database.db.get_conn().create_function('synthetic_block', 0, block)
+        busy = threading.Thread(target=lambda: database.db.execute_sql(
+            'SELECT synthetic_block()', require_commit=False).fetchone())
+        busy.start()
+        try:
+            self.assertTrue(started.wait(3))
+            began = time.time()
+            self.assertEqual(3, len(self.searches()['searchRequests']))
+            self.assertLess(time.time() - began, 3)
+        finally:
+            release.set()
+            busy.join(10)
+
+    def test_filters_sorting_and_paging_are_unchanged(self):
+        filtered = self.searches(filterModel={'query': {'filtertype': 'freetext', 'filter': 'synthetic 1'}})
+        self.assertEqual(1, filtered['totalRequests'])
+        self.assertEqual(['synthetic 1'], [row['query'] for row in filtered['searchRequests']])
+        second = self.searches(page=2, limit=2, sortModel={'column': 'query', 'sortMode': 1})
+        self.assertEqual(3, second['totalRequests'])
+        self.assertEqual(['synthetic 2'], [row['query'] for row in second['searchRequests']])
+
+    def test_total_is_remembered_briefly_but_rows_stay_current(self):
+        self.stats.HISTORY_COUNT_SECONDS = 60
+        self.assertEqual(3, self.searches()['totalRequests'])
+        self.add_search('synthetic new')
+        again = self.searches()
+        self.assertEqual(3, again['totalRequests'])
+        self.assertEqual(4, len(again['searchRequests']))
+        # A different filter has its own total.
+        other = self.searches(filterModel={'query': {'filtertype': 'freetext', 'filter': 'new'}})
+        self.assertEqual(1, other['totalRequests'])
+        self.stats.HISTORY_COUNT_SECONDS = 0
+        self.assertEqual(4, self.searches()['totalRequests'])
+
+
 class QuotaQueryTests(Base):
     def seed(self):
         first = database.Indexer.create(name='quota')
