@@ -18,6 +18,11 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, 'libs')]
 
+# Central European time with daylight saving, without needing zone files. Set
+# before the imports below, because the date libraries remember the zone.
+os.environ['TZ'] = 'CET-1CEST,M3.5.0,M10.5.0/3'
+time.tzset()
+
 import arrow
 from bunch import Bunch
 from requests import Response
@@ -618,6 +623,87 @@ class HistoryPageTests(Base):
         self.assertEqual(1, other['totalRequests'])
         self.stats.HISTORY_COUNT_SECONDS = 0
         self.assertEqual(4, self.searches()['totalRequests'])
+
+
+class StatisticsNumberTests(Base):
+    """Numbers on the statistics page, for data small enough to work out by hand."""
+
+    def setUp(self):
+        super(StatisticsNumberTests, self).setUp()
+        from nzbhydra import stats
+        self.stats = stats
+        self.configured = list(indexers.configured_indexers)
+        del indexers.configured_indexers[:]
+        indexers.configured_indexers.extend(
+            Bunch(name=name, settings=Bunch(enabled=True)) for name in ('alpha', 'beta'))
+        self.alpha = database.Indexer.create(name='alpha')
+        self.beta = database.Indexer.create(name='beta')
+
+    def tearDown(self):
+        del indexers.configured_indexers[:]
+        indexers.configured_indexers.extend(self.configured)
+        super(StatisticsNumberTests, self).tearDown()
+
+    def search(self, when, query='synthetic', answers=()):
+        entry = database.Search.create(internal=True, query=query, time=when)
+        for indexer, count, successful in answers:
+            database.IndexerSearch.create(indexer=indexer, search=entry, time=when,
+                                          resultsCount=count, successful=successful)
+        return entry
+
+    def download(self, when):
+        access = database.IndexerApiAccess.create(indexer=self.alpha, time=when, type='nzb',
+                                                  url='https://example.invalid/nzb',
+                                                  response_successful=True, response_time=1)
+        result = database.SearchResult.create(id='synthetic-%s' % when.isoformat(), indexer=self.alpha,
+                                              guid=when.isoformat(), title='synthetic',
+                                              link='https://example.invalid/nzb', firstFound=when)
+        database.IndexerNzbDownload.create(searchResult=result, apiAccess=access,
+                                           title='synthetic', mode='serve')
+
+    def collect(self):
+        self.settle()
+        after = arrow.get(datetime.datetime(2026, 1, 1)).timestamp
+        before = arrow.get(datetime.datetime(2026, 12, 1)).timestamp
+        return self.stats.getStats(after, before)
+
+    @staticmethod
+    def counted(rows, key):
+        return dict((row[key], row['count']) for row in rows if row['count'])
+
+    def test_result_shares(self):
+        when = datetime.datetime(2026, 3, 10, 12, 0)
+        self.search(when, answers=[(self.alpha, 30, True), (self.beta, 70, True)])
+        # beta failed here, so this search counts for alpha's share only.
+        self.search(when, answers=[(self.alpha, 10, True), (self.beta, 0, False)])
+        # Searches without any criteria and searches outside the period are left out.
+        self.search(when, query=None, answers=[(self.alpha, 500, True)])
+        self.search(datetime.datetime(2025, 3, 10), answers=[(self.beta, 900, True)])
+        shares = dict((row['name'], row['avgResultsShare'])
+                      for row in self.collect()['avgIndexerSearchResultsShares'])
+        self.assertEqual({'alpha': 36, 'beta': 70}, shares)  # 40 of 110 and 70 of 100
+
+    def test_result_share_without_data(self):
+        shares = [row['avgResultsShare'] for row in self.collect()['avgIndexerSearchResultsShares']]
+        self.assertEqual(['N/A', 'N/A'], shares)
+
+    def test_searches_and_downloads_are_counted_in_local_time(self):
+        # Winter: 23:30 UTC on Sunday 4 January is Monday 00:30 local.
+        self.search(datetime.datetime(2026, 1, 4, 23, 30))
+        # Summer: 12:15 UTC on Wednesday 1 July is 14:15 local.
+        self.search(datetime.datetime(2026, 7, 1, 12, 15))
+        self.search(datetime.datetime(2026, 7, 1, 12, 45))
+        self.download(datetime.datetime(2026, 7, 4, 22, 5))  # Sunday 00:05 local
+        data = self.collect()
+        searches, downloads = data['timeBasedSearchStats'], data['timeBasedDownloadStats']
+        self.assertEqual({'Mon': 1, 'Wed': 2}, self.counted(searches['perDayOfWeek'], 'day'))
+        self.assertEqual({0: 1, 14: 2}, self.counted(searches['perHourOfDay'], 'hour'))
+        self.assertEqual({'Sun': 1}, self.counted(downloads['perDayOfWeek'], 'day'))
+        self.assertEqual({0: 1}, self.counted(downloads['perHourOfDay'], 'hour'))
+        # Every day and hour is listed, in order, even without activity.
+        self.assertEqual(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
+                         [row['day'] for row in searches['perDayOfWeek']])
+        self.assertEqual(list(range(24)), [row['hour'] for row in searches['perHourOfDay']])
 
 
 class QuotaQueryTests(Base):

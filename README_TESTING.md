@@ -23,7 +23,7 @@ The runner streams a Git archive into one uniquely labelled disposable container
 | Indexer request admission | Permanent authentication disablement and persisted rate limits, retries and concurrency |
 | Search/API behavior | Binsearch and NZBIndex request/parse/paging/details contracts; authenticated XML/JSON rendering; metadata failure behavior and database timeout handling |
 | Database compatibility | Retention index for new/existing databases, repeated migration, bounded cleanup, timeout/lock exception safety |
-| Database stalls | Transaction ownership and ordering, read deadlines and interruption, preserved writes, recovery through the Newznab API with concurrent clients and external commits, history and statistics pages reading outside the search queue, searches waiting for another writer, quota index plans, decisions and migration |
+| Database stalls | Transaction ownership and ordering, read deadlines and interruption, preserved writes, recovery through the Newznab API with concurrent clients and external commits, history and statistics pages reading outside the search queue, searches waiting for another writer, statistics result shares and local-time counts, quota index plans, decisions and migration |
 | Settings and restart | Real entry-point startup twice with the same synthetic configuration/database; API key enforcement; persisted settings, schema version and a sentinel database record |
 | Version handling | Application comparator across legacy/next-series boundaries; inherited version/changelog consistency |
 | TLS and diagnostics | Trusted/untrusted/wrong-host loopback HTTPS; credential redaction and diagnostic exports |

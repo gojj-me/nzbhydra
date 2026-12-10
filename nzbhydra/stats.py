@@ -5,12 +5,10 @@ from __future__ import unicode_literals
 
 import logging
 import time
-from itertools import groupby
 
 import arrow
 from builtins import *
-from dateutil import tz
-from peewee import fn, JOIN
+from peewee import fn, JOIN, SQL
 
 from nzbhydra import database
 from nzbhydra.database import Indexer, IndexerApiAccess, IndexerNzbDownload, Search, IndexerStatus, TvIdCache, MovieIdCache, SearchResult
@@ -82,8 +80,30 @@ def get_avg_indexer_response_times(after, before):
     return result
 
 
+def get_result_shares(afterSql, beforeSql):
+    """Each indexer's part of all results of the searches it answered, by indexer id.
+
+    One pass over the period. Querying per indexer reads that indexer's whole
+    history twice, however short the period is.
+    """
+    return dict(database.db.execute_sql(
+        """
+        SELECT t.indexer_id, 100.0 * sum(t.own) / sum(t.total)
+        FROM (SELECT search_id, indexer_id, own, answered,
+                     sum(own) OVER (PARTITION BY search_id) AS total
+              FROM (SELECT search_id, indexer_id, sum(resultsCount) AS own, max(successful) AS answered
+                    FROM indexersearch
+                    WHERE time > %(after)s AND time < %(before)s
+                    GROUP BY search_id, indexer_id)) t
+        JOIN search s ON s.id = t.search_id
+        WHERE t.answered AND (s.episode NOT NULL OR s.season NOT NULL OR s.identifier_key NOT NULL OR s.query NOT NULL)
+        GROUP BY t.indexer_id
+        """ % {"after": afterSql, "before": beforeSql}).fetchall())
+
+
 def get_avg_indexer_search_results_share(afterSql, beforeSql):
     results = []
+    shares = get_result_shares(afterSql, beforeSql)
     for p in Indexer.select().order_by(Indexer.name):
         try:
             indexer = getIndexerByName(p.name)
@@ -93,24 +113,8 @@ def get_avg_indexer_search_results_share(afterSql, beforeSql):
         except IndexerNotFoundException:
             logger.error("Unable to find indexer %s in configuration" % p.name)
             continue
-        innerSelect = """(SELECT ps.search_id
-                                    FROM indexersearch ps, search s
-                                    WHERE ps.indexer_id == %(id)d AND ps.search_id = s.id AND ps.successful AND (s.episode NOT NULL OR s.season NOT NULL OR s.identifier_key NOT NULL OR s.query NOT NULL)) AND ps.time > %(after)s and ps.time < %(before)s""" % {"id": p.id, "after": afterSql,
-                                                                                                                                                                                                                                                                   "before": beforeSql}
-
-        result = database.db.execute_sql(
-            """
-            SELECT (100 *
-            (SELECT cast(sum(ps.resultsCount) AS FLOAT)
-             FROM indexersearch ps
-             WHERE ps.search_id IN %s AND ps.indexer_id == %d))
-           /
-           (SELECT sum(ps.resultsCount)
-            FROM indexersearch ps
-            WHERE ps.search_id IN %s) AS sumAllResults
-             """
-            % (innerSelect, p.id, innerSelect)).fetchone()
-        avgResultsShare = int(result[0]) if result is not None and len(result) > 0 and result[0] is not None else "N/A"
+        share = shares.get(p.id)
+        avgResultsShare = int(share) if share is not None else "N/A"
 
         result = database.db.execute_sql(
             """
@@ -219,44 +223,34 @@ def get_avg_indexer_access_success(afterSql, beforeSql):
 
 
 def getTimeBasedDownloadStats(after, before):
-    downloads = list(IndexerNzbDownload(). \
-        select(Indexer.name, IndexerApiAccess.response_successful, IndexerApiAccess.time). \
-        where((IndexerApiAccess.time > after) & (IndexerApiAccess.time < before)). \
-        join(IndexerApiAccess, JOIN.LEFT_OUTER). \
-        join(Indexer, JOIN.LEFT_OUTER).dicts())
-    downloadTimes = [arrow.get(x["time"]).to(tz.tzlocal()) for x in downloads]
-
-    perDayOfWeek, perHourOfDay = calculcateTimeBasedStats(downloadTimes)
-
-    return {"perDayOfWeek": perDayOfWeek, "perHourOfDay": perHourOfDay}
+    downloads = IndexerNzbDownload.select() \
+        .join(IndexerApiAccess, JOIN.LEFT_OUTER) \
+        .where((IndexerApiAccess.time > after) & (IndexerApiAccess.time < before))
+    return count_by_local_time(downloads, IndexerApiAccess.time)
 
 
 def getTimeBasedSearchStats(after, before):
-    searches = Search().select(Search.time).where((Search.time > after) & (Search.time < before))
-    searchTimes = [arrow.get(x.time).to(tz.tzlocal()) for x in searches]
-
-    perDayOfWeek, perHourOfDay = calculcateTimeBasedStats(searchTimes)
-
-    return {"perDayOfWeek": perDayOfWeek, "perHourOfDay": perHourOfDay}
+    searches = Search.select().where((Search.time > after) & (Search.time < before))
+    return count_by_local_time(searches, Search.time)
 
 
-def calculcateTimeBasedStats(downloadTimes):
-    daysOfWeek = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    perDayOfWeek = {x: 0 for x in range(1, 8)}  # Even days withot activity should be contained so they're included in the graph
-    for x in range(1, 8):
-        dayKey = lambda x: x.isoweekday()
-        sortedByDay = sorted(downloadTimes, key=dayKey)
-        for key, group in groupby(sortedByDay, dayKey):
-            perDayOfWeek[key] = len(list(group))
-    perDayOfWeek = [{"day": daysOfWeek[key - 1], "count": value} for key, value in perDayOfWeek.iteritems()]
-    perHourOfDay = {x: 0 for x in range(0, 24)}  # See above
-    for x in range(1, 8):
-        hourKey = lambda x: x.hour
-        sortedByHour = sorted(downloadTimes, key=hourKey)
-        for key, group in groupby(sortedByHour, hourKey):
-            perHourOfDay[key] = len(list(group))
-    perHourOfDay = [{"hour": key, "count": value} for key, value in perHourOfDay.iteritems()]
-    return perDayOfWeek, perHourOfDay
+def count_by_local_time(query, time_field):
+    """Rows per weekday and per hour of the day, in local time.
+
+    SQLite does the grouping: converting every row in Python takes minutes on a
+    long history.
+    """
+    bucket = fn.strftime("%w %H", time_field, "localtime").coerce(False)
+    # Days and hours without activity are listed too, so they show in the graphs.
+    per_day = [0] * 7  # Monday first
+    per_hour = [0] * 24
+    for key, count in query.select(bucket, fn.Count(SQL("1")).coerce(False)).group_by(bucket).tuples():
+        weekday, hour = key.split()
+        per_day[(int(weekday) - 1) % 7] += count  # %w starts at Sunday
+        per_hour[int(hour)] += count
+    days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    return {"perDayOfWeek": [{"day": day, "count": count} for day, count in zip(days, per_day)],
+            "perHourOfDay": [{"hour": hour, "count": count} for hour, count in enumerate(per_hour)]}
 
 
 def getIndexerBasedDownloadStats(afterSql, beforeSql):
